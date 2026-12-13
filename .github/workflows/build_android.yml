@@ -1,0 +1,711 @@
+name: Build VitalRhythm Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-android-apk:
+    name: Build Android (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Prepare Capacitor Android project
+        run: |
+          mkdir -p www
+          cp index.html manifest.webmanifest sw.js www/
+          cp -r icons www/
+          npm init -y
+          npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/app@7 @capacitor/local-notifications@7
+          npx cap init "VitalRhythm" "com.vitalrhythm.tracker" --web-dir www
+          npx cap add android
+          npx cap sync android
+      - name: Configure Android permissions and always-on low-power service in AndroidManifest.xml
+        run: |
+          python - << 'PY'
+          from pathlib import Path
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          txt = manifest.read_text(encoding="utf-8")
+          perms = [
+              '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+              '    <uses-permission android:name="android.permission.VIBRATE" />',
+              '    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />',
+              '    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />',
+          ]
+          for p in perms:
+              if p.strip() not in txt:
+                  txt = txt.replace("<application", p + "\n    <application", 1)
+
+          service_decl = '''        <service
+              android:name=".VitalRhythmService"
+              android:enabled="true"
+              android:exported="false"
+              android:stopWithTask="false"
+              android:foregroundServiceType="specialUse">
+              <property
+                  android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                  android:value="Low-power screen-time, posture, and Bluetooth earphone health monitoring" />
+          </service>'''
+          if "VitalRhythmService" not in txt:
+              txt = txt.replace("</application>", service_decl + "\n    </application>", 1)
+
+          manifest.write_text(txt, encoding="utf-8")
+          PY
+      - name: Add low-power Digital Wellbeing-style VitalRhythmService and ScreenTimePlugin
+        run: |
+          python - << 'PY'
+          from pathlib import Path
+          pkg_dir = Path("android/app/src/main/java/com/vitalrhythm/tracker")
+          pkg_dir.mkdir(parents=True, exist_ok=True)
+
+          service_java = '''package com.vitalrhythm.tracker;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.SharedPreferences;
+          import android.content.pm.ServiceInfo;
+          import android.media.AudioDeviceCallback;
+          import android.media.AudioDeviceInfo;
+          import android.media.AudioManager;
+          import android.media.AudioPlaybackConfiguration;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import android.os.SystemClock;
+          import androidx.core.app.NotificationCompat;
+          import java.util.List;
+
+          public class VitalRhythmService extends Service {
+              public static final String PREFS = "vitalrhythm_native_state";
+              private static final String CH_MONITOR = "vr_monitor_silent";
+              private static final String CH_ALERTS = "vr_break_alerts";
+              private static final int NOTIF_ID_MONITOR = 1001;
+              private static final long REST_RESET_MS = 10L * 60L * 1000L; // 10 minutes screen-off auto-reset
+
+              private static final Object LOCK = new Object();
+              private static VitalRhythmService instance;
+
+              private boolean isScreenOn = true;
+              private long screenOnStartMs = 0L;
+              private long screenOffStartMs = 0L;
+              private long accumulatedScreenMs = 0L;
+              private boolean screenRestResetPending = false;
+
+              private boolean earConnected = false;
+              private boolean earStreaming = false;
+              private String earDeviceName = "";
+              private long earStreamStartMs = 0L;
+              private long earQuietStartMs = 0L;
+              private long accumulatedEarMs = 0L;
+
+              // Running cycle counters for background alerts when app tab is closed
+              private long bgEyeCycleMs = 0L;
+              private long bgPostureCycleMs = 0L;
+              private long bgEarCycleMs = 0L;
+              private boolean bgEyeNotified = false;
+              private boolean bgPostureNotified = false;
+              private boolean bgEarNotified = false;
+
+              private BroadcastReceiver screenReceiver;
+              private AudioManager audioManager;
+              private AudioDeviceCallback audioDeviceCallback;
+              private AudioManager.AudioPlaybackCallback playbackCallback;
+              private Handler handler;
+
+              // Lightweight safety verifier that ONLY runs while audio is streaming or screen is ON
+              private final Runnable activeCheckRunnable = new Runnable() {
+                  @Override
+                  public void run() {
+                      try {
+                          refreshEarphoneState();
+                          checkBackgroundBreakNotifications();
+                      } catch (Exception ignored) {}
+                      synchronized (LOCK) {
+                          if (isScreenOn || earStreaming) {
+                              handler.postDelayed(this, 5000L);
+                          }
+                      }
+                  }
+              };
+
+              public static void ensureStarted(Context ctx) {
+                  Intent i = new Intent(ctx, VitalRhythmService.class);
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          ctx.startForegroundService(i);
+                      } else {
+                          ctx.startService(i);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              public static void saveThresholds(Context ctx, long eyeSec, long postureSec, long earSec, boolean postureEnabled) {
+                  SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                  sp.edit()
+                      .putLong("eye_thresh_ms", Math.max(60L, eyeSec) * 1000L)
+                      .putLong("posture_thresh_ms", Math.max(60L, postureSec) * 1000L)
+                      .putLong("ear_thresh_ms", Math.max(60L, earSec) * 1000L)
+                      .putBoolean("posture_enabled", postureEnabled)
+                      .apply();
+              }
+
+              public static void resetCycle(String type) {
+                  synchronized (LOCK) {
+                      if (instance == null) return;
+                      if ("eye".equals(type)) {
+                          instance.bgEyeCycleMs = 0L;
+                          instance.bgEyeNotified = false;
+                      } else if ("posture".equals(type)) {
+                          instance.bgPostureCycleMs = 0L;
+                          instance.bgPostureNotified = false;
+                      } else if ("ear".equals(type)) {
+                          instance.bgEarCycleMs = 0L;
+                          instance.bgEarNotified = false;
+                      }
+                  }
+              }
+
+              public static long[] consumeState(Context ctx, String[] outDevice, boolean[] outFlags) {
+                  synchronized (LOCK) {
+                      long now = SystemClock.elapsedRealtime();
+                      if (instance != null) {
+                          instance.refreshEarphoneState();
+                          if (instance.isScreenOn && instance.screenOnStartMs > 0L) {
+                              long d = Math.max(0L, now - instance.screenOnStartMs);
+                              instance.accumulatedScreenMs += d;
+                              instance.bgEyeCycleMs += d;
+                              instance.bgPostureCycleMs += d;
+                              instance.screenOnStartMs = now;
+                          }
+                          if (instance.earStreaming && instance.earStreamStartMs > 0L) {
+                              long ed = Math.max(0L, now - instance.earStreamStartMs);
+                              instance.accumulatedEarMs += ed;
+                              instance.bgEarCycleMs += ed;
+                              instance.earStreamStartMs = now;
+                          }
+                          long screenSecs = instance.accumulatedScreenMs / 1000L;
+                          instance.accumulatedScreenMs %= 1000L;
+                          long earSecs = instance.accumulatedEarMs / 1000L;
+                          instance.accumulatedEarMs %= 1000L;
+
+                          outFlags[0] = instance.isScreenOn;
+                          outFlags[1] = instance.earConnected;
+                          outFlags[2] = instance.earStreaming;
+                          outFlags[3] = instance.screenRestResetPending;
+                          instance.screenRestResetPending = false;
+                          outDevice[0] = instance.earDeviceName;
+                          instance.persistSnapshot();
+                          return new long[]{ screenSecs, earSecs };
+                      }
+                  }
+                  SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                  long s = sp.getLong("acc_screen_ms", 0L) / 1000L;
+                  long e = sp.getLong("acc_ear_ms", 0L) / 1000L;
+                  boolean reset = sp.getBoolean("screen_rest_reset", false);
+                  sp.edit().putLong("acc_screen_ms", 0L).putLong("acc_ear_ms", 0L).putBoolean("screen_rest_reset", false).apply();
+                  outFlags[0] = true;
+                  outFlags[1] = false;
+                  outFlags[2] = false;
+                  outFlags[3] = reset;
+                  outDevice[0] = "";
+                  return new long[]{ s, e };
+              }
+
+              private void persistSnapshot() {
+                  SharedPreferences sp = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                  sp.edit()
+                      .putLong("acc_screen_ms", accumulatedScreenMs)
+                      .putLong("acc_ear_ms", accumulatedEarMs)
+                      .putBoolean("screen_rest_reset", screenRestResetPending)
+                      .apply();
+              }
+
+              private void createNotificationChannels() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm == null) return;
+                      NotificationChannel monitor = new NotificationChannel(
+                          CH_MONITOR, "VitalRhythm Background Monitor", NotificationManager.IMPORTANCE_LOW
+                      );
+                      monitor.setShowBadge(false);
+                      nm.createNotificationChannel(monitor);
+
+                      NotificationChannel alerts = new NotificationChannel(
+                          CH_ALERTS, "VitalRhythm Health Reminders", NotificationManager.IMPORTANCE_HIGH
+                      );
+                      nm.createNotificationChannel(alerts);
+                  }
+              }
+
+              private Notification buildOngoingNotification() {
+                  Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                  PendingIntent pi = PendingIntent.getActivity(
+                      this, 0, launch != null ? launch : new Intent(),
+                      Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                          ? (PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)
+                          : PendingIntent.FLAG_UPDATE_CURRENT
+                  );
+                  return new NotificationCompat.Builder(this, CH_MONITOR)
+                      .setContentTitle("VitalRhythm active")
+                      .setContentText("Monitoring screen, posture & safe earphone use (low power)")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setOngoing(true)
+                      .setSilent(true)
+                      .setPriority(NotificationCompat.PRIORITY_LOW)
+                      .setContentIntent(pi)
+                      .build();
+              }
+
+              private void postBreakAlert(int id, String title, String body) {
+                  try {
+                      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm == null) return;
+                      Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                      PendingIntent pi = PendingIntent.getActivity(
+                          this, id, launch != null ? launch : new Intent(),
+                          Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                              ? (PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)
+                              : PendingIntent.FLAG_UPDATE_CURRENT
+                      );
+                      Notification n = new NotificationCompat.Builder(this, CH_ALERTS)
+                          .setContentTitle(title)
+                          .setContentText(body)
+                          .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                          .setAutoCancel(true)
+                          .setPriority(NotificationCompat.PRIORITY_HIGH)
+                          .setContentIntent(pi)
+                          .build();
+                      nm.notify(id, n);
+                  } catch (Exception ignored) {}
+              }
+
+              private void checkBackgroundBreakNotifications() {
+                  SharedPreferences sp = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                  long eyeThresh = sp.getLong("eye_thresh_ms", 20L * 60L * 1000L);
+                  long postureThresh = sp.getLong("posture_thresh_ms", 45L * 60L * 1000L);
+                  long earThresh = sp.getLong("ear_thresh_ms", 60L * 60L * 1000L);
+                  boolean postureEnabled = sp.getBoolean("posture_enabled", true);
+
+                  long now = SystemClock.elapsedRealtime();
+                  synchronized (LOCK) {
+                      long curEye = bgEyeCycleMs + (isScreenOn && screenOnStartMs > 0L ? Math.max(0L, now - screenOnStartMs) : 0L);
+                      long curPosture = bgPostureCycleMs + (isScreenOn && screenOnStartMs > 0L ? Math.max(0L, now - screenOnStartMs) : 0L);
+                      long curEar = bgEarCycleMs + (earStreaming && earStreamStartMs > 0L ? Math.max(0L, now - earStreamStartMs) : 0L);
+
+                      if (isScreenOn && curEye >= eyeThresh && !bgEyeNotified) {
+                          bgEyeNotified = true;
+                          postBreakAlert(2001, "VitalRhythm — Eye Break", "Look 20 feet away for 20 seconds to relax your eyes.");
+                      }
+                      if (isScreenOn && postureEnabled && curPosture >= postureThresh && !bgPostureNotified) {
+                          bgPostureNotified = true;
+                          postBreakAlert(2002, "VitalRhythm — Posture Check", "Sit tall, relax your shoulders, and stretch for 30 seconds.");
+                      }
+                      if (earStreaming && curEar >= earThresh && !bgEarNotified) {
+                          bgEarNotified = true;
+                          postBreakAlert(2003, "VitalRhythm — Ear Rest", "Safe earphone listening limit reached. Take a quiet 2-minute break.");
+                      }
+                  }
+              }
+
+              private void scheduleActiveLoopIfNeeded() {
+                  handler.removeCallbacks(activeCheckRunnable);
+                  synchronized (LOCK) {
+                      if (isScreenOn || earStreaming) {
+                          handler.postDelayed(activeCheckRunnable, 5000L);
+                      }
+                  }
+              }
+
+              private void refreshEarphoneState() {
+                  boolean connected = false;
+                  String devName = "";
+                  boolean streaming = false;
+                  if (audioManager != null) {
+                      AudioDeviceInfo[] outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+                      for (AudioDeviceInfo d : outputs) {
+                          int type = d.getType();
+                          boolean isHeadset =
+                              type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                              type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                              type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                              type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                              type == 22 ||
+                              type == 26;
+                          if (isHeadset) {
+                              connected = true;
+                              CharSequence p = d.getProductName();
+                              if (p != null && p.length() > 0) {
+                                  devName = p.toString();
+                              } else {
+                                  devName = (type == AudioDeviceInfo.TYPE_WIRED_HEADSET || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES)
+                                      ? "Wired Earphones" : "Bluetooth Earphones";
+                              }
+                              break;
+                          }
+                      }
+                      int vol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+                      streaming = connected && vol > 0 && audioManager.isMusicActive();
+                  }
+
+                  long now = SystemClock.elapsedRealtime();
+                  synchronized (LOCK) {
+                      if (earStreaming && !streaming) {
+                          // Audio stopped or headset disconnected — flush exact streamed ms and STOP immediately
+                          if (earStreamStartMs > 0L) {
+                              long d = Math.max(0L, now - earStreamStartMs);
+                              accumulatedEarMs += d;
+                              bgEarCycleMs += d;
+                          }
+                          earStreamStartMs = 0L;
+                          earQuietStartMs = now;
+                      } else if (!earStreaming && streaming) {
+                          // Reset background ear-rest cycle ONLY after 10+ minutes of continuous quiet
+                          if (earQuietStartMs > 0L && (now - earQuietStartMs) >= REST_RESET_MS) {
+                              bgEarCycleMs = 0L;
+                              bgEarNotified = false;
+                          }
+                          earStreamStartMs = now;
+                          earQuietStartMs = 0L;
+                      }
+                      earConnected = connected;
+                      earStreaming = streaming;
+                      earDeviceName = connected ? devName : "";
+                      persistSnapshot();
+                  }
+                  scheduleActiveLoopIfNeeded();
+              }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  instance = this;
+                  handler = new Handler(Looper.getMainLooper());
+                  createNotificationChannels();
+
+                  Notification ongoing = buildOngoingNotification();
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(NOTIF_ID_MONITOR, ongoing, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                  } else {
+                      startForeground(NOTIF_ID_MONITOR, ongoing);
+                  }
+
+                  SharedPreferences sp = getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                  PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                  synchronized (LOCK) {
+                      accumulatedScreenMs = sp.getLong("acc_screen_ms", 0L);
+                      accumulatedEarMs = sp.getLong("acc_ear_ms", 0L);
+                      screenRestResetPending = sp.getBoolean("screen_rest_reset", false);
+                      isScreenOn = (pm == null) || pm.isInteractive();
+                      screenOnStartMs = isScreenOn ? SystemClock.elapsedRealtime() : 0L;
+                      screenOffStartMs = isScreenOn ? 0L : SystemClock.elapsedRealtime();
+                  }
+
+                  screenReceiver = new BroadcastReceiver() {
+                      @Override
+                      public void onReceive(Context context, Intent intent) {
+                          if (intent == null || intent.getAction() == null) return;
+                          String action = intent.getAction();
+                          long now = SystemClock.elapsedRealtime();
+                          synchronized (LOCK) {
+                              if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                                  if (isScreenOn && screenOnStartMs > 0L) {
+                                      long d = Math.max(0L, now - screenOnStartMs);
+                                      accumulatedScreenMs += d;
+                                      bgEyeCycleMs += d;
+                                      bgPostureCycleMs += d;
+                                  }
+                                  isScreenOn = false;
+                                  screenOnStartMs = 0L;
+                                  screenOffStartMs = now;
+                                  persistSnapshot();
+                              } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
+                                  if (!isScreenOn) {
+                                      // If screen was OFF for 10+ minutes, reset screen & posture timers fresh!
+                                      if (screenOffStartMs > 0L && (now - screenOffStartMs) >= REST_RESET_MS) {
+                                          accumulatedScreenMs = 0L;
+                                          bgEyeCycleMs = 0L;
+                                          bgPostureCycleMs = 0L;
+                                          bgEyeNotified = false;
+                                          bgPostureNotified = false;
+                                          screenRestResetPending = true;
+                                      }
+                                      isScreenOn = true;
+                                      screenOnStartMs = now;
+                                      screenOffStartMs = 0L;
+                                      persistSnapshot();
+                                  }
+                              }
+                          }
+                          scheduleActiveLoopIfNeeded();
+                      }
+                  };
+                  IntentFilter filter = new IntentFilter();
+                  filter.addAction(Intent.ACTION_SCREEN_OFF);
+                  filter.addAction(Intent.ACTION_SCREEN_ON);
+                  filter.addAction(Intent.ACTION_USER_PRESENT);
+                  registerReceiver(screenReceiver, filter);
+
+                  audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                  if (audioManager != null) {
+                      audioDeviceCallback = new AudioDeviceCallback() {
+                          @Override
+                          public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                              refreshEarphoneState();
+                          }
+                          @Override
+                          public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                              refreshEarphoneState();
+                          }
+                      };
+                      audioManager.registerAudioDeviceCallback(audioDeviceCallback, handler);
+
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          playbackCallback = new AudioManager.AudioPlaybackCallback() {
+                              @Override
+                              public void onPlaybackConfigChanged(List<AudioPlaybackConfiguration> configs) {
+                                  refreshEarphoneState();
+                              }
+                          };
+                          audioManager.registerAudioPlaybackCallback(playbackCallback, handler);
+                      }
+                  }
+                  refreshEarphoneState();
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  return START_STICKY;
+              }
+
+              @Override
+              public void onTaskRemoved(Intent rootIntent) {
+                  synchronized (LOCK) {
+                      persistSnapshot();
+                  }
+                  super.onTaskRemoved(rootIntent);
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (handler != null) handler.removeCallbacks(activeCheckRunnable);
+                  if (screenReceiver != null) {
+                      try { unregisterReceiver(screenReceiver); } catch (Exception ignored) {}
+                      screenReceiver = null;
+                  }
+                  if (audioManager != null) {
+                      if (audioDeviceCallback != null) {
+                          try { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback); } catch (Exception ignored) {}
+                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && playbackCallback != null) {
+                          try { audioManager.unregisterAudioPlaybackCallback(playbackCallback); } catch (Exception ignored) {}
+                      }
+                  }
+                  synchronized (LOCK) {
+                      persistSnapshot();
+                      if (instance == this) instance = null;
+                  }
+                  super.onDestroy();
+              }
+          }
+          '''
+          (pkg_dir / "VitalRhythmService.java").write_text(
+              "\n".join(line[10:] if line.startswith("          ") else line for line in service_java.splitlines()) + "\n",
+              encoding="utf-8"
+          )
+
+          plugin_java = '''package com.vitalrhythm.tracker;
+
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          @CapacitorPlugin(name = "ScreenTime")
+          public class ScreenTimePlugin extends Plugin {
+              @Override
+              public void load() {
+                  VitalRhythmService.ensureStarted(getContext().getApplicationContext());
+              }
+
+              @PluginMethod
+              public void consumeScreenOnSeconds(PluginCall call) {
+                  VitalRhythmService.ensureStarted(getContext().getApplicationContext());
+                  String[] outDevice = new String[]{ "" };
+                  boolean[] outFlags = new boolean[]{ true, false, false, false };
+                  long[] secs = VitalRhythmService.consumeState(getContext().getApplicationContext(), outDevice, outFlags);
+
+                  JSObject ret = new JSObject();
+                  ret.put("seconds", secs[0]);
+                  ret.put("earphoneSeconds", secs[1]);
+                  ret.put("screenOn", outFlags[0]);
+                  ret.put("earphoneConnected", outFlags[1]);
+                  ret.put("earphoneStreaming", outFlags[2]);
+                  ret.put("screenRestReset", outFlags[3]);
+                  ret.put("earphoneDevice", outDevice[0]);
+                  call.resolve(ret);
+              }
+
+              @PluginMethod
+              public void updateThresholds(PluginCall call) {
+                  long eyeSec = call.getInt("eyeSeconds", 1200);
+                  long postureSec = call.getInt("postureSeconds", 2700);
+                  long earSec = call.getInt("earSeconds", 3600);
+                  boolean postureEnabled = call.getBoolean("postureEnabled", true);
+                  VitalRhythmService.saveThresholds(getContext().getApplicationContext(), eyeSec, postureSec, earSec, postureEnabled);
+                  call.resolve();
+              }
+
+              @PluginMethod
+              public void resetBreakCycle(PluginCall call) {
+                  String type = call.getString("type", "eye");
+                  VitalRhythmService.resetCycle(type);
+                  call.resolve();
+              }
+          }
+          '''
+          (pkg_dir / "ScreenTimePlugin.java").write_text(
+              "\n".join(line[10:] if line.startswith("          ") else line for line in plugin_java.splitlines()) + "\n",
+              encoding="utf-8"
+          )
+
+          main_java = '''package com.vitalrhythm.tracker;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(ScreenTimePlugin.class);
+                  super.onCreate(savedInstanceState);
+                  VitalRhythmService.ensureStarted(getApplicationContext());
+              }
+          }
+          '''
+          (pkg_dir / "MainActivity.java").write_text(
+              "\n".join(line[10:] if line.startswith("          ") else line for line in main_java.splitlines()) + "\n",
+              encoding="utf-8"
+          )
+          PY
+      - name: Apply custom launcher icon (uncropped Android adaptive safe zone)
+        run: |
+          pip install --quiet pillow
+          python - << 'PY'
+          from PIL import Image
+          from pathlib import Path
+          img = Image.open("icons/icon-512.png").convert("RGBA")
+          bg_rgb = img.getpixel((4, 4))[:3]
+          bg_hex = "#{:02x}{:02x}{:02x}".format(*bg_rgb)
+
+          legacy_sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          adaptive_sizes = {
+              "mipmap-mdpi": 108,
+              "mipmap-hdpi": 162,
+              "mipmap-xhdpi": 216,
+              "mipmap-xxhdpi": 324,
+              "mipmap-xxxhdpi": 432,
+          }
+          res_dir = Path("android/app/src/main/res")
+          for folder, sz in legacy_sizes.items():
+              d = res_dir / folder
+              if d.exists():
+                  canvas = Image.new("RGBA", (sz, sz), bg_rgb + (255,))
+                  inner = max(1, int(sz * 0.88))
+                  off = (sz - inner) // 2
+                  resized_in = img.resize((inner, inner), Image.Resampling.LANCZOS)
+                  canvas.paste(resized_in, (off, off), resized_in)
+                  canvas.save(d / "ic_launcher.png")
+                  canvas.save(d / "ic_launcher_round.png")
+
+                  asz = adaptive_sizes[folder]
+                  fg = Image.new("RGBA", (asz, asz), bg_rgb + (255,))
+                  safe = max(1, int(asz * 0.66))
+                  aoff = (asz - safe) // 2
+                  resized_safe = img.resize((safe, safe), Image.Resampling.LANCZOS)
+                  fg.paste(resized_safe, (aoff, aoff), resized_safe)
+                  fg.save(d / "ic_launcher_foreground.png")
+
+          bg_xml = res_dir / "values" / "ic_launcher_background.xml"
+          if bg_xml.exists():
+              bg_xml.write_text(
+                  f'<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">{bg_hex}</color>\n</resources>\n',
+                  encoding="utf-8"
+              )
+          PY
+      - name: Route Gradle through Google Maven Central mirror (prevents 429 rate limit)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def fallbackName = 'mavenCentralFallback'
+          def patchRepos = { RepositoryHandler repos ->
+              def changed = false
+              repos.all { repo ->
+                  if (repo instanceof MavenArtifactRepository && repo.name != fallbackName) {
+                      def u = repo.url?.toString() ?: ''
+                      if (u.contains('repo.maven.apache.org/maven2') || u.contains('repo1.maven.org/maven2')) {
+                          repo.url = mirrorUrl
+                          changed = true
+                      }
+                  }
+              }
+              if (changed && repos.findByName(fallbackName) == null) {
+                  repos.maven {
+                      name = fallbackName
+                      url = 'https://repo.maven.apache.org/maven2/'
+                  }
+              }
+          }
+          gradle.settingsEvaluated { settings ->
+              patchRepos(settings.pluginManagement.repositories)
+              patchRepos(settings.dependencyResolutionManagement.repositories)
+          }
+          gradle.allprojects { proj ->
+              patchRepos(proj.buildscript.repositories)
+              patchRepos(proj.repositories)
+          }
+          EOF
+      - name: Build Android APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: VitalRhythm-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
