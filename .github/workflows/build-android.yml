@@ -615,18 +615,40 @@ jobs:
               encoding="utf-8"
           )
           PY
-      - name: Apply custom launcher icon (uncropped Android adaptive safe zone)
+      - name: Apply custom launcher icon (Android legacy + adaptive v26)
         run: |
           pip install --quiet pillow
           python - << 'PY'
-          from PIL import Image
+          from PIL import Image, ImageDraw
           from pathlib import Path
-          icon_path = Path("icons/icon-512.png") if Path("icons/icon-512.png").exists() else Path("icon-512.png")
-          if not icon_path.exists():
-              print("No icon-512.png found, keeping default Capacitor launcher icon.")
-              raise SystemExit(0)
-          img = Image.open(icon_path).convert("RGBA")
-          bg_rgb = img.getpixel((4, 4))[:3]
+
+          candidates = [
+              Path("icons/icon-512.png"),
+              Path("icon-512.png"),
+              Path("icons/icon-192.png"),
+              Path("icon-192.png"),
+              Path("www/icons/icon-512.png"),
+              Path("www/icons/icon-192.png"),
+          ]
+          icon_path = next((p for p in candidates if p.exists()), None)
+          if icon_path is None:
+              for p in sorted(Path(".").rglob("*icon*.png")):
+                  if "android/" not in p.as_posix() and "node_modules/" not in p.as_posix():
+                      icon_path = p
+                      break
+
+          if icon_path is not None:
+              print(f"Using launcher icon: {icon_path}")
+              img = Image.open(icon_path).convert("RGBA")
+              bg_rgb = img.getpixel((4, 4))[:3]
+          else:
+              print("WARNING: No icon-512.png found in repo; generating fallback VitalRhythm icon.")
+              bg_rgb = (22, 78, 63)
+              img = Image.new("RGBA", (512, 512), bg_rgb + (255,))
+              draw = ImageDraw.Draw(img)
+              draw.ellipse((56, 56, 456, 456), outline=(52, 211, 153, 255), width=22)
+              draw.line([(120, 270), (195, 270), (235, 170), (280, 345), (320, 240), (392, 240)], fill=(255, 255, 255, 255), width=26, joint="curve")
+
           bg_hex = "#{:02x}{:02x}{:02x}".format(*bg_rgb)
 
           legacy_sizes = {
@@ -643,32 +665,57 @@ jobs:
               "mipmap-xxhdpi": 324,
               "mipmap-xxxhdpi": 432,
           }
+
           res_dir = Path("android/app/src/main/res")
+
+          # Remove conflicting default vector/xml launcher drawables so Android uses our mipmap PNGs
+          for stale in [
+              res_dir / "drawable" / "ic_launcher_foreground.xml",
+              res_dir / "drawable-v24" / "ic_launcher_foreground.xml",
+              res_dir / "drawable" / "ic_launcher_background.xml",
+              res_dir / "mipmap-anydpi-v26" / "ic_launcher_monochrome.xml",
+          ]:
+              if stale.exists():
+                  stale.unlink()
+                  print(f"Removed conflicting default resource: {stale}")
+
           for folder, sz in legacy_sizes.items():
               d = res_dir / folder
-              if d.exists():
-                  canvas = Image.new("RGBA", (sz, sz), bg_rgb + (255,))
-                  inner = max(1, int(sz * 0.88))
-                  off = (sz - inner) // 2
-                  resized_in = img.resize((inner, inner), Image.Resampling.LANCZOS)
-                  canvas.paste(resized_in, (off, off), resized_in)
-                  canvas.save(d / "ic_launcher.png")
-                  canvas.save(d / "ic_launcher_round.png")
+              d.mkdir(parents=True, exist_ok=True)
 
-                  asz = adaptive_sizes[folder]
-                  fg = Image.new("RGBA", (asz, asz), bg_rgb + (255,))
-                  safe = max(1, int(asz * 0.66))
-                  aoff = (asz - safe) // 2
-                  resized_safe = img.resize((safe, safe), Image.Resampling.LANCZOS)
-                  fg.paste(resized_safe, (aoff, aoff), resized_safe)
-                  fg.save(d / "ic_launcher_foreground.png")
+              legacy = img.resize((sz, sz), Image.Resampling.LANCZOS)
+              legacy.save(d / "ic_launcher.png")
+              legacy.save(d / "ic_launcher_round.png")
 
+              asz = adaptive_sizes[folder]
+              fg = Image.new("RGBA", (asz, asz), bg_rgb + (255,))
+              safe = max(1, int(asz * 0.72))
+              aoff = (asz - safe) // 2
+              resized_safe = img.resize((safe, safe), Image.Resampling.LANCZOS)
+              fg.paste(resized_safe, (aoff, aoff), resized_safe)
+              fg.save(d / "ic_launcher_foreground.png")
+
+          # Always write background color resource
           bg_xml = res_dir / "values" / "ic_launcher_background.xml"
-          if bg_xml.exists():
-              bg_xml.write_text(
-                  f'<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">{bg_hex}</color>\n</resources>\n',
-                  encoding="utf-8"
-              )
+          bg_xml.parent.mkdir(parents=True, exist_ok=True)
+          bg_xml.write_text(
+              f'<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">{bg_hex}</color>\n</resources>\n',
+              encoding="utf-8"
+          )
+
+          # Always write Android 8+ (API 26+) adaptive icon XMLs pointing explicitly to @mipmap/ic_launcher_foreground
+          anydpi = res_dir / "mipmap-anydpi-v26"
+          anydpi.mkdir(parents=True, exist_ok=True)
+          adaptive_xml = (
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+              '    <background android:drawable="@color/ic_launcher_background"/>\n'
+              '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n'
+              '</adaptive-icon>\n'
+          )
+          (anydpi / "ic_launcher.xml").write_text(adaptive_xml, encoding="utf-8")
+          (anydpi / "ic_launcher_round.xml").write_text(adaptive_xml, encoding="utf-8")
+          print(f"Applied custom launcher icons across all mipmap densities + mipmap-anydpi-v26 (bg={bg_hex}).")
           PY
       - name: Route Gradle through Google Maven Central mirror (prevents 429 rate limit)
         run: |
